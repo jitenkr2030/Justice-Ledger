@@ -1,0 +1,304 @@
+version: '3.8'
+
+services:
+  # MongoDB Database
+  mongodb:
+    image: mongo:7.0
+    container_name: justice-ledger-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: justice123
+      MONGO_INITDB_DATABASE: justice-ledger
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+      - ./mongodb-init:/docker-entrypoint-initdb.d
+    networks:
+      - justice-network
+
+  # Redis Cache
+  redis:
+    image: redis:7.2-alpine
+    container_name: justice-ledger-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - justice-network
+
+  # Hyperledger Fabric Network
+  fabric-ca:
+    image: hyperledger/fabric-ca:latest
+    container_name: justice-ledger-fabric-ca
+    environment:
+      - FABRIC_CA_HOME=/etc/hyperledger/fabric-ca-server
+      - FABRIC_CA_SERVER_CA_NAME=ca-org1
+      - FABRIC_CA_SERVER_CA_CERTFILE=/certs/ca-cert.pem
+      - FABRIC_CA_SERVER_CA_KEYFILE=/certs/ca-key.pem
+      - FABRIC_CA_SERVER_PORT=7054
+      - FABRIC_CA_SERVER_OPERATIONS_LISTENADDRESS=0.0.0.0:17054
+      - FABRIC_CA_SERVER_BCCSP_DEFAULT=SW
+      - FABRIC_CA_SERVER_BCCSP_SW_FILEKEY=SW
+      - FABRIC_CA_SERVER_BCCSP_SW_HASH=SHA2
+      - FABRIC_CA_SERVER_BCCSP_SW_KEYSIZE=256
+      - FABRIC_CA_SERVER_DEBUG=true
+      - CORE_VM_DOCKER_HOSTCONFIG_NETWORKMODE=docker_default
+      - CONFIGTX_ORDERER_ORDERER_TYPE=solo
+      - ORDERER_GENERAL_LISTENADDRESS=0.0.0.0
+      - ORDERER_GENERAL_LISTENPORT=7050
+      - ORDERER_GENERAL_GENESISMETHOD=file
+      - ORDERER_GENERAL_GENESISFILE=/etc/hyperledger/configtx/genesis.block
+      - ORDERER_GENERAL_LOCALMSPID=OrdererMSP
+      - ORDERER_GENERAL_LOCALMSPDIR=/certs/orderer/msp
+      - ORDERER_GENERAL_TLS_ENABLED=true
+      - ORDERER_GENERAL_TLS_PRIVATEKEY=/certs/orderer/tls/server.key
+      - ORDERER_GENERAL_TLS_CERTIFICATE=/certs/orderer/tls/server.crt
+      - ORDERER_GENERAL_TLS_ROOTCAS=[/certs/orderer/tls/ca.crt]
+      - ORDERER_GENERAL_LOGLEVEL=info
+      - ORDERER_GENERAL_LOGFORMAT=%{color}%{time} %{level} %{module} %{message}%{color_RESET}
+      - ORDERER_CHANNELPARTICIPATION_ENABLED=true
+      - ORDERER_ADMIN_LISTENADDRESS=0.0.0.0:17050
+      - ORDERER_ADMIN_TLS_ENABLED=true
+      - ORDERER_ADMIN_TLS_CERTIFICATE=/certs/orderer/tls/server.crt
+      - ORDERER_ADMIN_TLS_PRIVATEKEY=/certs/orderer/tls/server.key
+      - ORDERER_ADMIN_TLS_ROOTCAS=[/certs/orderer/tls/ca.crt]
+      - ORDERER_ADMIN_LOGLEVEL=info
+    ports:
+      - "7054:7054"
+      - "17054:17054"
+      - "17050:17050"
+    volumes:
+      - ./fabric/config:/etc/hyperledger/config
+      - ./fabric/certs:/certs
+    networks:
+      - justice-network
+
+  # JUSTICELEDGER Backend API
+  justice-ledger-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: justice-ledger-api
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - MONGODB_URI=mongodb://admin:justice123@mongodb:27017/justice-ledger?authSource=admin
+      - REDIS_URL=redis://redis:6379
+      - JWT_SECRET=your-super-secret-jwt-key-change-in-production
+      - FABRIC_CONNECTION_PROFILE=/app/blockchain/connection.json
+      - BLOCKCHAIN_WALLET_PATH=/app/blockchain/wallet
+      - BLOCKCHAIN_CHANNEL_NAME=justicechannel
+      - BLOCKCHAIN_CONTRACT_NAME=justicecontract
+      - FRONTEND_URLS=http://localhost:3000,http://localhost:4000
+      - AI_SERVICE_URL=http://ai-service:5000
+      - FILE_STORAGE_PATH=/app/uploads
+      - LOG_LEVEL=info
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./uploads:/app/uploads
+      - ./logs:/app/logs
+      - ./fabric:/app/blockchain
+    depends_on:
+      - mongodb
+      - redis
+      - fabric-ca
+    networks:
+      - justice-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # AI Service (Python-based)
+  ai-service:
+    build:
+      context: ./ai-services
+      dockerfile: Dockerfile
+    container_name: justice-ledger-ai
+    restart: unless-stopped
+    environment:
+      - FLASK_ENV=production
+      - FLASK_PORT=5000
+      - MODEL_PATH=/app/models
+      - REDIS_URL=redis://redis:6379
+      - MONGODB_URI=mongodb://admin:justice123@mongodb:27017/justice-ledger?authSource=admin
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./ai-models:/app/models
+      - ./logs:/app/logs
+    depends_on:
+      - redis
+      - mongodb
+    networks:
+      - justice-network
+
+  # File Storage Service (MinIO)
+  minio:
+    image: minio/minio:latest
+    container_name: justice-ledger-storage
+    restart: unless-stopped
+    environment:
+      - MINIO_ROOT_USER=justiceadmin
+      - MINIO_ROOT_PASSWORD=justice123minio
+      - MINIO_DEFAULT_BUCKETS=evidence,documents,reports
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    networks:
+      - justice-network
+
+  # NGINX Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: justice-ledger-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - justice-ledger-api
+      - ai-service
+    networks:
+      - justice-network
+
+  # Monitoring Stack
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: justice-ledger-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - justice-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: justice-ledger-grafana
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana:/etc/grafana/provisioning
+    depends_on:
+      - prometheus
+    networks:
+      - justice-network
+
+  # ELK Stack for Logging
+  elasticsearch:
+    image: elasticsearch:8.11.0
+    container_name: justice-ledger-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - xpack.security.enabled=false
+    ports:
+      - "9200:9200"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      - justice-network
+
+  kibana:
+    image: kibana:8.11.0
+    container_name: justice-ledger-kibana
+    restart: unless-stopped
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports:
+      - "5601:5601"
+    depends_on:
+      - elasticsearch
+    networks:
+      - justice-network
+
+  logstash:
+    image: logstash:8.11.0
+    container_name: justice-ledger-logstash
+    restart: unless-stopped
+    volumes:
+      - ./elk/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+      - ./logs:/logs:ro
+    depends_on:
+      - elasticsearch
+    networks:
+      - justice-network
+
+  # Load Balancer
+  haproxy:
+    image: haproxy:2.8-alpine
+    container_name: justice-ledger-lb
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+      - "8443:8443"
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      - justice-ledger-api
+    networks:
+      - justice-network
+
+  # Backup Service
+  backup-service:
+    build:
+      context: ./backup
+      dockerfile: Dockerfile
+    container_name: justice-ledger-backup
+    restart: unless-stopped
+    environment:
+      - MONGODB_URI=mongodb://admin:justice123@mongodb:27017/justice-ledger?authSource=admin
+      - S3_BUCKET=justice-ledger-backups
+      - AWS_ACCESS_KEY_ID=your-aws-access-key
+      - AWS_SECRET_ACCESS_KEY=your-aws-secret-key
+    volumes:
+      - ./backups:/app/backups
+      - ./logs:/app/logs
+    depends_on:
+      - mongodb
+    networks:
+      - justice-network
+    profiles:
+      - maintenance
+
+volumes:
+  mongodb_data:
+    driver: local
+  redis_data:
+    driver: local
+  minio_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+  elasticsearch_data:
+    driver: local
+
+networks:
+  justice-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
